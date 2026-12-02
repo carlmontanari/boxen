@@ -50,8 +50,11 @@ Use Go duration strings such as `5s`, `2m`, and `20m`. Duration fields are requi
 | `hidden` | Do not wait for the response to echo before sending return. |
 | `once` | Trigger this callback at most once in the step. |
 | `completes` | End the prompts step after the matching callback. |
+| `delayAfter` | Optional delay (for example, `30s`) after sending the full response, including any return character. Omit it or use `0s` for no delay.|
 
 Give a successful terminal prompt `completes: true`; otherwise the step can continue until its timeout. Use `once` for first-boot dialogs and password changes so the same buffered prompt cannot repeatedly trigger a response.
+
+Use `delayAfter: 30s`, for example, to pace a recurring callback that refreshes an intermediate login prompt. The console buffers new output during the delay, but Boxen waits before processing it. A delay counts toward `prompts.timeout` and also applies before a callback marked `completes: true` ends the step. The delay does not send any input on its own; another response requires another matching prompt.
 
 Non-hidden responses wait for their echo before the return character is sent, under the same rules as `write` steps; an echo that does not arrive within two minutes fails the step. A prompt with `sendReturn: false` skips the echo wait along with the return character.
 

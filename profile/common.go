@@ -2,7 +2,9 @@ package profile
 
 import (
 	"bytes"
+	"fmt"
 	"regexp"
+	"time"
 )
 
 // Contains holds some fields that help us determine if we should match on some output.
@@ -98,6 +100,26 @@ type Prompt struct {
 	Hidden    bool `yaml:"hidden"`
 	Once      bool `yaml:"once"`
 	Completes bool `yaml:"completes"`
+	// DelayAfter pauses prompt processing after the response has been sent.
+	DelayAfter *string `yaml:"delayAfter,omitempty"`
+}
+
+// DelayAfterDuration returns the optional, non-negative delay after a prompt response.
+func (p *Prompt) DelayAfterDuration() (time.Duration, error) {
+	if p.DelayAfter == nil {
+		return 0, nil
+	}
+
+	d, err := time.ParseDuration(*p.DelayAfter)
+	if err != nil {
+		return 0, err
+	}
+
+	if d < 0 {
+		return 0, fmt.Errorf("%q %w: must be non-negative", *p.DelayAfter, errInvalid)
+	}
+
+	return d, nil
 }
 
 // StepReadUntil defines how we read until some output on the terminal.
