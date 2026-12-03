@@ -44,7 +44,6 @@ func TestPromptCallbackDelays(t *testing.T) {
 		{
 			Prompt:     boxenprofile.Contains{Contains: "ready>"},
 			Response:   "done",
-			Hidden:     true,
 			Completes:  true,
 			DelayAfter: new(doneDelay.String()),
 		},
@@ -72,7 +71,10 @@ func TestPromptCallbackDelays(t *testing.T) {
 	checkPromptTestDelay(t, second, retryDelay)
 
 	writePromptTestOutput(t, peer, "password:\r\nready>\r\n")
-	readPromptTestResponse(t, peer, "done\r")
+	readPromptTestResponse(t, peer, "done")
+	// a non-hidden response waits for its echo before the return character is sent
+	writePromptTestOutput(t, peer, "done")
+	readPromptTestResponse(t, peer, "\r")
 	checkPromptTestDelay(t, password, onceDelay)
 
 	err := <-done

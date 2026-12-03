@@ -82,6 +82,8 @@ func (a *Agent) processStepPrompts(ctx context.Context, step *boxenprofile.Step)
 			logged,
 			"sendReturn",
 			sendReturn,
+			"delayAfter",
+			delay,
 			"completes",
 			p.Completes,
 		)
@@ -157,13 +159,9 @@ func (a *Agent) processStepPrompts(ctx context.Context, step *boxenprofile.Step)
 					return nil
 				}
 
-				// The console session continues to buffer output while callbacks are paused.
-				select {
-				case <-ctx.Done():
-				case <-time.After(delay):
-				}
-
-				return ctx.Err()
+				// nothing is read from the console during the delay; output accumulates in the
+				// socket buffer and is searched once the callback returns
+				return pauseFor(ctx, delay)
 			},
 			opts...,
 		)
@@ -191,7 +189,8 @@ func (a *Agent) writePromptResponse(
 		return err
 	}
 
-	// A bare keystroke requires neither echo handling nor a return character.
+	// a response sent without a return does not wait for its echo, bootloaders and
+	// similar consumers of bare keystrokes often do not echo them
 	if !sendReturn {
 		return nil
 	}
@@ -204,6 +203,16 @@ func (a *Agent) writePromptResponse(
 	}
 
 	return c.WriteReturn()
+}
+
+// pauseFor waits for the delay to elapse, ending early with the context's error if ctx is done.
+func pauseFor(ctx context.Context, delay time.Duration) error {
+	select {
+	case <-ctx.Done():
+	case <-time.After(delay):
+	}
+
+	return ctx.Err()
 }
 
 func (a *Agent) processStepReadUntil(ctx context.Context, step *boxenprofile.Step) error {
