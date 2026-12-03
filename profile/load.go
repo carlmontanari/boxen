@@ -177,6 +177,10 @@ func (s *StepPrompts) validate() error {
 		if err != nil {
 			return fmt.Errorf("prompts.prompts[%d].prompt: %w", idx, err)
 		}
+
+		if _, err := s.Prompts[idx].DelayAfterDuration(); err != nil {
+			return fmt.Errorf("prompts.prompts[%d].delayAfter: %w", idx, err)
+		}
 	}
 
 	return nil

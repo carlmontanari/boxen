@@ -53,6 +53,11 @@ func (a *Agent) processStepPrompts(ctx context.Context, step *boxenprofile.Step)
 	for idx, p := range step.Prompts.Prompts {
 		cbName := promptCallbackName(idx, p.Name)
 
+		delay, err := p.DelayAfterDuration()
+		if err != nil {
+			return fmt.Errorf("parsing delayAfter of %s: %w", cbName, err)
+		}
+
 		response, err := a.f.RenderTemplate(p.Response)
 		if err != nil {
 			return fmt.Errorf("rendering response of %s: %w", cbName, err)
@@ -77,6 +82,8 @@ func (a *Agent) processStepPrompts(ctx context.Context, step *boxenprofile.Step)
 			logged,
 			"sendReturn",
 			sendReturn,
+			"delayAfter",
+			delay,
 			"completes",
 			p.Completes,
 		)
@@ -143,27 +150,18 @@ func (a *Agent) processStepPrompts(ctx context.Context, step *boxenprofile.Step)
 
 				defer a.l.Info("callback completed", "callback name", cbName)
 
-				err := c.Write(response)
+				err := a.writePromptResponse(ctx, c, response, sendReturn, p.Hidden)
 				if err != nil {
 					return err
 				}
 
-				// a response sent without a return does not wait for its echo, bootloaders and
-				// similar consumers of bare keystrokes often do not echo them
-				if !sendReturn {
+				if delay == 0 {
 					return nil
 				}
 
-				if p.Hidden {
-					return c.WriteReturn()
-				}
-
-				err = a.waitForEcho(ctx, response)
-				if err != nil {
-					return err
-				}
-
-				return c.WriteReturn()
+				// nothing is read from the console during the delay; output accumulates in the
+				// socket buffer and is searched once the callback returns
+				return pauseFor(ctx, delay)
 			},
 			opts...,
 		)
@@ -178,6 +176,43 @@ func (a *Agent) processStepPrompts(ctx context.Context, step *boxenprofile.Step)
 	}
 
 	return nil
+}
+
+func (a *Agent) writePromptResponse(
+	ctx context.Context,
+	c *scrapligocli.Cli,
+	response string,
+	sendReturn, hidden bool,
+) error {
+	err := c.Write(response)
+	if err != nil {
+		return err
+	}
+
+	// a response sent without a return does not wait for its echo, bootloaders and
+	// similar consumers of bare keystrokes often do not echo them
+	if !sendReturn {
+		return nil
+	}
+
+	if !hidden {
+		err = a.waitForEcho(ctx, response)
+		if err != nil {
+			return err
+		}
+	}
+
+	return c.WriteReturn()
+}
+
+// pauseFor waits for the delay to elapse, ending early with the context's error if ctx is done.
+func pauseFor(ctx context.Context, delay time.Duration) error {
+	select {
+	case <-ctx.Done():
+	case <-time.After(delay):
+	}
+
+	return ctx.Err()
 }
 
 func (a *Agent) processStepReadUntil(ctx context.Context, step *boxenprofile.Step) error {

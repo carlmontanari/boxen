@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	boxenassets "github.com/carlmontanari/boxen/assets"
 )
@@ -113,6 +114,60 @@ run:
 	w := p.Packaging.Process[1].Write
 	if w.SendReturn == nil || *w.SendReturn {
 		t.Fatal("sendReturn false should parse as false")
+	}
+}
+
+func TestLoadPromptDelayAfter(t *testing.T) {
+	const promptStep = `    - type: prompts
+      prompts:
+        timeout: 1m
+        prompts:
+          - prompt:
+              contains: "login:"
+            response: admin
+`
+
+	for _, tc := range []struct {
+		name    string
+		yaml    string
+		want    time.Duration
+		invalid bool
+	}{
+		{name: "omitted"},
+		{name: "zero", yaml: "0s"},
+		{name: "positive", yaml: "30s", want: 30 * time.Second},
+		{name: "invalid", yaml: "soon", invalid: true},
+		{name: "negative", yaml: "-1s", invalid: true},
+		{name: "empty", yaml: `""`, invalid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			step := promptStep
+			if tc.yaml != "" {
+				step += "            delayAfter: " + tc.yaml + "\n"
+			}
+
+			data := strings.Replace(minimalProfile, "    - type: readUntil", step+
+				"    - type: readUntil", 1)
+
+			p, err := Load([]byte(data))
+			if tc.invalid {
+				const field = "packaging.process[0]: prompts.prompts[0].delayAfter"
+				if err == nil || !strings.Contains(err.Error(), field) {
+					t.Fatalf("expected validation error for %s, got %v", field, err)
+				}
+
+				return
+			}
+
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			got, err := p.Packaging.Process[0].Prompts.Prompts[0].DelayAfterDuration()
+			if err != nil || got != tc.want {
+				t.Fatalf("delay = %v, %v; want %v", got, err, tc.want)
+			}
+		})
 	}
 }
 
