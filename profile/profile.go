@@ -40,7 +40,9 @@ type Profile struct {
 	// starts and exposed to templates as {{ .dataNICMACs }}.
 	DataNICMACs []string `yaml:"-"`
 
-	// InstanceUUID is set by the agent at runtime so the VM keeps its system UUID across restarts
-	// of the same container; packaging uses a random UUID.
+	// InstanceUUID and RunDisk select the runtime identity and overlay. Packaging ignores both.
 	InstanceUUID string `yaml:"-"`
+	RunDisk      string `yaml:"-"`
+	// ManagementNICMAC is the saved automatic MAC for transparent management.
+	ManagementNICMAC string `yaml:"-"`
 }

@@ -300,10 +300,38 @@ func TestUseRunDisk(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			if got := useRunDisk(test.args); !slices.Equal(got, test.want) {
+			if got := useRunDisk(
+				test.args,
+				boxenconstants.RunDiskFilename,
+			); !slices.Equal(
+				got,
+				test.want,
+			) {
 				t.Fatalf("got %v, want %v", got, test.want)
 			}
 		})
+	}
+}
+
+func TestPersistentMACsRespectProfileAndNAT(t *testing.T) {
+	t.Setenv(boxenconstants.EnvClabMgmtPassthrough, "")
+	t.Setenv(boxenconstants.EnvClabMgmtMAC, "")
+
+	p := testQemuProfile(false)
+	p.VirtualMachine.Overrides = map[string][]QemuConfigField{
+		dataNICs: {{OnRun: true, Val: []QemuConfigVal{
+			{Content: "-device"}, {Content: "e1000,mac=02:00:00:00:00:bb"},
+		}}},
+	}
+	p.ResolvePersistentNICMACs([]string{"02:00:00:00:00:01"}, "02:00:00:00:00:02")
+	args, err := p.QemuArgs(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(args, p.VirtualMachine.GetNicType()+",netdev=mgmt") ||
+		!slices.Contains(args, "e1000,mac=02:00:00:00:00:bb") ||
+		len(p.DataNICMACs) != 0 || p.PinnedManagementMAC() != "" {
+		t.Fatalf("Boxen assigned a MAC to a profile- or QEMU-owned NIC: %v", args)
 	}
 }
 

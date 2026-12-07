@@ -45,6 +45,11 @@ func QemuArgsFromProfile(
 		return nil, err
 	}
 
+	return p.QemuArgs(isPackaging)
+}
+
+// QemuArgs renders launch arguments after the profile's configuration hook has run.
+func (p *Profile) QemuArgs(isPackaging bool) ([]string, error) {
 	instanceUUID := p.InstanceUUID
 	if isPackaging || instanceUUID == "" {
 		instanceUUID = uuid.NewString()
@@ -129,22 +134,25 @@ func QemuArgsFromProfile(
 
 	// rewrite last, so drive references added via QEMU_ADDITIONAL_ARGS point at the overlay too
 	if !isPackaging {
-		out = useRunDisk(out)
+		out = useRunDisk(out, cmp.Or(p.RunDisk, boxenconstants.RunDiskFilename))
 	}
 
 	return out, nil
 }
 
-// useRunDisk points the VM at the per-container overlay instead of the packaged disk. It rewrites
+// useRunDisk points the VM at the runtime overlay instead of the packaged disk. It rewrites
 // every reference to the packaged disk, including path-qualified ones and ones from profile
 // overrides, mutators, and extras, so the packaged disk is only ever opened read-only as the
 // overlay's backing file.
-func useRunDisk(args []string) []string {
+func useRunDisk(args []string, path string) []string {
 	const fileOpt = "file="
+
+	// QEMU escapes a literal comma by doubling it in drive options.
+	drivePath := strings.ReplaceAll(path, ",", ",,")
 
 	for idx, arg := range args {
 		if arg == boxenconstants.DiskFilename {
-			args[idx] = boxenconstants.RunDiskFilename
+			args[idx] = path
 
 			continue
 		}
@@ -164,7 +172,7 @@ func useRunDisk(args []string) []string {
 				continue
 			}
 
-			opts[optIdx] = fileOpt + boxenconstants.RunDiskFilename
+			opts[optIdx] = fileOpt + drivePath
 			args[idx] = strings.Join(opts, ",")
 		}
 	}
@@ -337,13 +345,9 @@ func qemuMgmtNIC(p *Profile, isPackaging bool) []string {
 	mac := ""
 
 	if managementPassthrough {
-		mac = os.Getenv(boxenconstants.EnvClabMgmtMAC)
+		mac = p.PinnedManagementMAC()
 		if mac == "" {
-			mac = getIntfMac(context.Background(), boxenutil.ClabMgmtIntfName())
-		}
-
-		if mac == "" {
-			mac = generateMac(0)
+			mac = automaticManagementMAC()
 		}
 	}
 
@@ -406,12 +410,49 @@ func qemuDataNICs(p *Profile) []string {
 	return nicCmd
 }
 
-// ResolveDataNICMACs sets the MAC of each data nic: the MAC of the matching container interface
-// when it exists, so the guest uses the MAC containerlab assigned, otherwise a generated one.
-func (p *Profile) ResolveDataNICMACs() {
-	p.DataNICMACs = make([]string, p.VirtualMachine.NicCount)
+// PinnedManagementMAC is shared by QEMU and the management network setup. The explicit override
+// takes precedence over the saved automatic address.
+func (p *Profile) PinnedManagementMAC() string {
+	return cmp.Or(os.Getenv(boxenconstants.EnvClabMgmtMAC), p.ManagementNICMAC)
+}
 
-	for idx := range p.DataNICMACs {
+func automaticManagementMAC() string {
+	mac := getIntfMac(context.Background(), boxenutil.ClabMgmtIntfName())
+	if mac != "" {
+		return mac
+	}
+
+	return generateMac(0)
+}
+
+// ResolvePersistentNICMACs fills the launch-time slots Boxen manages, after configuration.
+func (p *Profile) ResolvePersistentNICMACs(data []string, management string) {
+	if _, overridden := p.VirtualMachine.Overrides[dataNICs]; !overridden {
+		p.resolveDataNICMACs(data)
+	}
+
+	_, overridden := p.VirtualMachine.Overrides[mgmtNIC]
+	if !overridden && p.VirtualMachine.IsManagementPassthroughEnabled() &&
+		os.Getenv(boxenconstants.EnvClabMgmtMAC) == "" {
+		if management == "" {
+			management = automaticManagementMAC()
+		}
+
+		p.ManagementNICMAC = management
+	}
+}
+
+// ResolveDataNICMACs selects data NIC MACs from the matching container interfaces or generates
+// addresses for slots without an interface.
+func (p *Profile) ResolveDataNICMACs() {
+	p.resolveDataNICMACs(nil)
+}
+
+func (p *Profile) resolveDataNICMACs(saved []string) {
+	p.DataNICMACs = make([]string, p.VirtualMachine.NicCount)
+	reused := copy(p.DataNICMACs, saved)
+
+	for idx := reused; idx < len(p.DataNICMACs); idx++ {
 		nicID := idx + 1
 
 		mac := getIntfMac(context.Background(), boxenutil.ClabIntfName(nicID))

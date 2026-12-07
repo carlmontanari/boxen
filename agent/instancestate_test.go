@@ -3,16 +3,206 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	boxenconstants "github.com/carlmontanari/boxen/constants"
+	boxenprofile "github.com/carlmontanari/boxen/profile"
+	"go.yaml.in/yaml/v4"
 )
+
+func TestPersistentInstanceState(t *testing.T) {
+	stateDir := persistentStateTestDir(t)
+	overlay := filepath.Join(stateDir, boxenconstants.RunDiskFilename)
+	binDir := t.TempDir()
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+	t.Setenv(boxenconstants.EnvClabIntfPrefix, "eth")
+	t.Setenv(boxenconstants.EnvClabMgmtIntf, "eth0")
+	t.Setenv(boxenconstants.EnvClabMgmtPassthrough, "")
+	t.Setenv(boxenconstants.EnvClabMgmtMAC, "")
+
+	// Different container-side MACs are visible on each simulated container creation.
+	writeStateTestExecutable(t, binDir, "ip", `#!/bin/sh
+case "$5" in
+  eth[012]) printf '[{"address":"02:00:00:00:%s:0%s"}]\n' "$TEST_BOOT" "${5#eth}" ;;
+  *) exit 1 ;;
+esac
+`)
+	// Stop at QEMU launch: capture the actual arguments and exercise the startup-error cleanup.
+	writeStateTestExecutable(t, binDir, qemuBinary, `#!/bin/sh
+printf '%s\n' "$@" > qemu.args
+echo 'test QEMU launched' >&2
+exec sleep 60
+`)
+
+	oldHealthPath := healthFilePath
+	healthFilePath = "test-health"
+	t.Cleanup(func() { healthFilePath = oldHealthPath })
+
+	t.Setenv("TEST_BOOT", "01")
+	first, _ := launchPersistentTestVM(t, 1)
+	qemuStateTestCommand(t, "qemu-io", "-f", "qcow2", "-c", "write -P 0x5a 0 512", overlay)
+
+	t.Setenv("TEST_BOOT", "02")
+	second, args := launchPersistentTestVM(t, 2)
+	qemuStateTestCommand(t, "qemu-io", "-f", "qcow2", "-c", "read -P 0x5a 0 512", overlay)
+	if first.p.InstanceUUID == "" || second.p.InstanceUUID != first.p.InstanceUUID {
+		t.Fatalf("UUID changed from %q to %q", first.p.InstanceUUID, second.p.InstanceUUID)
+	}
+	for _, want := range []string{
+		first.p.InstanceUUID,
+		"if=ide,file=" + overlay + ",format=qcow2",
+		"e1000,netdev=mgmt,mac=02:00:00:00:01:00",
+		"e1000,netdev=p001,bus=pci.1,addr=0x2,mac=02:00:00:00:01:01",
+		"e1000,netdev=p002,bus=pci.1,addr=0x3,mac=02:00:00:00:02:02",
+	} {
+		if !slices.Contains(args, want) {
+			t.Fatalf("missing %q in %v", want, args)
+		}
+	}
+	calls := stubNetCommand(t)
+	if err := second.wireMgmtTap(t.Context(), "tap0", "eth0"); err != nil {
+		t.Fatal(err)
+	}
+	assertCalls(t, (*calls)[6:7], [][]string{
+		{"ip", "link", "set", "dev", "eth0", "address", "02:00:00:00:01:00"},
+	})
+
+	t.Run("overrides don't replace saved identity", func(t *testing.T) {
+		const explicitUUID = "123e4567-e89b-12d3-a456-426614174000"
+		const explicitMAC = "02:00:00:00:00:99"
+		t.Setenv(boxenconstants.EnvClabUUID, explicitUUID)
+		t.Setenv(boxenconstants.EnvClabMgmtMAC, explicitMAC)
+		a, args := launchPersistentTestVM(t, 1)
+		if args[3] != explicitUUID ||
+			!slices.Contains(args, "e1000,netdev=mgmt,mac="+explicitMAC) ||
+			a.p.PinnedManagementMAC() != explicitMAC {
+			t.Fatalf("explicit identity was ignored: %v", args)
+		}
+	})
+
+	again, _ := launchPersistentTestVM(t, 2)
+	if again.p.InstanceUUID != first.p.InstanceUUID ||
+		again.p.PinnedManagementMAC() != first.p.PinnedManagementMAC() ||
+		!slices.Equal(again.p.DataNICMACs, second.p.DataNICMACs) {
+		t.Fatal("the saved identity changed after overrides")
+	}
+}
+
+func TestPersistentInstanceRejectsIncompatibleState(t *testing.T) {
+	stateDir := persistentStateTestDir(t)
+	a := NewAgent(slog.LevelError)
+	a.p.VirtualMachine = &boxenprofile.VirtualMachine{}
+	lock, err := lockInstanceState(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lock.Close() }()
+
+	if err := a.preparePersistentInstance(t.Context(), stateDir); err != nil {
+		t.Fatal(err)
+	}
+	err = NewAgent(slog.LevelError).Run(t.Context(), "", "", "", "")
+	if err == nil || !strings.Contains(err.Error(), "already in use") {
+		t.Fatalf("expected lock contention, got %v", err)
+	}
+
+	t.Setenv(boxenconstants.EnvClabUUID, "123e4567-e89b-12d3-a456-426614174000")
+	path := filepath.Join(stateDir, boxenconstants.InstanceUUIDFilename)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.preparePersistentInstance(t.Context(), stateDir); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("expected missing UUID error, got %v", err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("missing UUID was replaced: %v", err)
+	}
+
+	qemuStateTestCommand(t, "qemu-io", "-f", "qcow2", "-c", "write -P 0x10 0 512",
+		boxenconstants.DiskFilename)
+	if err := a.preparePersistentInstance(t.Context(), stateDir); err == nil ||
+		!strings.Contains(err.Error(), "fingerprint mismatch") {
+		t.Fatalf("expected backing disk mismatch, got %v", err)
+	}
+}
+
+func persistentStateTestDir(t *testing.T) string {
+	t.Helper()
+	for _, binary := range []string{qemuImgBinary, "qemu-io"} {
+		if _, err := exec.LookPath(binary); err != nil {
+			t.Skipf("%s not available", binary)
+		}
+	}
+
+	stateDir := t.TempDir()
+	t.Setenv(boxenconstants.EnvClabUUID, "")
+	t.Setenv(boxenconstants.EnvStateDir, stateDir)
+	t.Chdir(t.TempDir())
+	qemuStateTestCommand(t, qemuImgBinary, "create", "-q", "-f", "qcow2",
+		boxenconstants.DiskFilename, "16M")
+
+	return stateDir
+}
+
+func writeStateTestExecutable(t *testing.T, dir, name, content string) {
+	t.Helper()
+	if err := os.WriteFile( //nolint: gosec // executable fixture in a test directory
+		filepath.Join(dir, name), []byte(content), 0o700,
+	); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func launchPersistentTestVM(t *testing.T, slots int) (agent *Agent, launchArgs []string) {
+	t.Helper()
+	p := &boxenprofile.Profile{
+		Name:      "persistent-test",
+		Run:       &boxenprofile.Run{},
+		Packaging: &boxenprofile.Packaging{},
+		VirtualMachine: &boxenprofile.VirtualMachine{
+			NicCount: 3, NicType: "e1000", NicPerBus: 26, Memory: 512, SerialPortCount: 1,
+			Configure: fmt.Sprintf(`def configure(vm):
+    return {"nicCount": %d, "managementPassthrough": True}`, slots),
+		},
+	}
+	content, err := yaml.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(profileFilename, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	a := NewAgent(slog.LevelError)
+	if err := a.Run(t.Context(), "", "", "", ""); err == nil ||
+		!strings.Contains(err.Error(), "test QEMU launched") {
+		t.Fatalf("expected test QEMU startup error, got %v", err)
+	}
+	args, err := os.ReadFile("qemu.args")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return a, strings.Split(strings.TrimSpace(string(args)), "\n")
+}
+
+func qemuStateTestCommand(t *testing.T, binary string, args ...string) {
+	t.Helper()
+	out, err := exec.CommandContext(t.Context(), binary, args...).CombinedOutput() //nolint: gosec
+	if err != nil || strings.Contains(string(out), "verification failed") {
+		t.Fatalf("%s %v: %v: %s", binary, args, err, out)
+	}
+}
 
 func TestRunPrepareDisk(t *testing.T) {
 	if _, err := exec.LookPath(qemuImgBinary); err != nil {

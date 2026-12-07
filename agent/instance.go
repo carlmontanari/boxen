@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	boxenerrors "github.com/carlmontanari/boxen/errors"
@@ -15,6 +16,25 @@ import (
 )
 
 const instanceStdoutLog = "instance_stdout.log"
+
+type instanceStderr struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (s *instanceStderr) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.buf.Write(p)
+}
+
+func (s *instanceStderr) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.buf.String()
+}
 
 func (a *Agent) startInstance(ctx context.Context, isPackaging bool) (*os.Process, error) {
 	var err error
@@ -24,7 +44,12 @@ func (a *Agent) startInstance(ctx context.Context, isPackaging bool) (*os.Proces
 		return nil, err
 	}
 
-	launchArgs, err := boxenprofile.QemuArgsFromProfile(a.p, isPackaging)
+	var launchArgs []string
+	if isPackaging {
+		launchArgs, err = boxenprofile.QemuArgsFromProfile(a.p, true)
+	} else {
+		launchArgs, err = a.p.QemuArgs(false)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -42,7 +67,7 @@ func (a *Agent) startInstance(ctx context.Context, isPackaging bool) (*os.Proces
 
 	a.l.Debug("vm launch command", "command", qemuBinary, "args", strings.Join(logArgs, "\n"))
 
-	var stderrBuf bytes.Buffer
+	var stderrBuf instanceStderr
 
 	cmd := exec.CommandContext(ctx, qemuBinary, launchArgs...) //nolint: gosec
 	cmd.Stdout = a.stdoutF
@@ -53,61 +78,60 @@ func (a *Agent) startInstance(ctx context.Context, isPackaging bool) (*os.Proces
 		return nil, err
 	}
 
-	errs := make(chan error, 1)
 	stderrIgnore := []string{}
 	if a.p.Packaging != nil {
 		stderrIgnore = a.p.Packaging.StdErrIgnore
 	}
 
-	// Watch the VM's stderr for early-startup failures. On success QEMU keeps
-	// running, so we can't simply wait on the process to learn whether it came
-	// up cleanly. Instead we periodically poll the accumulated stderr buffer and
-	// treat the first non-blank line that isn't in the profile's ignore list as
-	// a fatal error, surfacing it on the errs channel. The select below waits a
-	// short window for such an error before declaring the instance healthy.
-	go func() {
-		for {
-			time.Sleep(stderrCheckInterval)
+	if err := a.checkInstanceStartup(ctx, &stderrBuf, stderrIgnore); err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
 
-			stderrOut := stderrBuf.String()
+		return nil, err
+	}
 
+	return cmd.Process, nil
+}
+
+// checkInstanceStartup treats unexpected stderr output within the startup window as fatal.
+func (a *Agent) checkInstanceStartup(
+	ctx context.Context, stderr *instanceStderr, ignore []string,
+) error {
+	ticker := time.NewTicker(stderrCheckInterval)
+	defer ticker.Stop()
+	timeout := time.NewTimer(stderrCheckDuration)
+	defer timeout.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timeout.C:
+			return nil
+		case <-ticker.C:
+			stderrOut := stderr.String()
 			if stderrOut == "" {
 				continue
 			}
 
 			a.l.Debug("read from stderr", "content", stderrOut)
-
-			lines := strings.Split(stderrOut, "\n") //nolint: modernize
-
-			for _, line := range lines {
+			for line := range strings.SplitSeq(stderrOut, "\n") {
 				if strings.TrimSpace(line) == "" {
 					continue
 				}
 
-				if slices.ContainsFunc(
-					stderrIgnore,
-					func(sub string) bool {
-						return strings.Contains(line, sub)
-					},
-				) {
+				if slices.ContainsFunc(ignore, func(sub string) bool {
+					return strings.Contains(line, sub)
+				}) {
 					continue
 				}
 
-				errs <- fmt.Errorf(
+				return fmt.Errorf(
 					"%w: stderr contains output, assuming failure. stderr: %q",
 					boxenerrors.ErrBoxen,
 					stderrOut,
 				)
-
-				return
 			}
 		}
-	}()
-
-	select {
-	case err := <-errs:
-		return nil, err
-	case <-time.After(stderrCheckDuration):
-		return cmd.Process, nil
 	}
 }

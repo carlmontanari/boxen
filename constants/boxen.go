@@ -33,6 +33,8 @@ const (
 	// RunDiskFilename is the per-container qcow2 overlay the VM writes to at runtime, so the
 	// packaged disk in the image layer is never copied up.
 	RunDiskFilename = "disk.overlay.qcow2"
+	// EnvStateDir opts boxen run into a node-owned persistent state directory.
+	EnvStateDir = "BOXEN_STATE_DIR"
 	// InstanceUUIDFilename stores the VM UUID generated for a container, so that a restarted
 	// container presents the same system UUID to the guest.
 	InstanceUUIDFilename = "instance.uuid"

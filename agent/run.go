@@ -33,6 +33,20 @@ func (a *Agent) Run(
 ) error {
 	a.l.Info("boxen run starting...")
 
+	var stateDir string
+	if path, configured := os.LookupEnv(boxenconstants.EnvStateDir); configured {
+		dir, err := lockInstanceState(path)
+		if err != nil {
+			return fmt.Errorf("%s %q: %w", boxenconstants.EnvStateDir, path, err)
+		}
+		defer func() { _ = dir.Close() }()
+
+		stateDir, err = filepath.Abs(path)
+		if err != nil {
+			return err
+		}
+	}
+
 	err := a.runLoadProfile()
 	if err != nil {
 		return err
@@ -50,38 +64,47 @@ func (a *Agent) Run(
 
 	errs := make(chan error, 1)
 
-	go a.startRun(ctx, errs)
+	ctx, cancel := context.WithCancel(ctx)
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		a.startRun(ctx, errs, stateDir)
+	}()
+	defer func() {
+		cancel()
+		<-finished
+	}()
 
 	select {
-	// here we just wait for the error or done, because we block on the context in the run
-	// method so we can defer killing the process if we get cancellation
-	case err := <-errs:
-		a.l.Error("received error from run process, exiting", "error", err.Error())
-
-		return err
-	case <-a.done:
-		a.l.Info("done reported, exiting")
-
-		return nil
+	case err = <-errs:
+	case <-finished:
+		select {
+		case err = <-errs:
+		default:
+		}
 	}
+	if err != nil {
+		a.l.Error("received error from run process, exiting", "error", err.Error())
+	}
+
+	return err
 }
 
-func (a *Agent) startRun(ctx context.Context, errs chan error) {
+func (a *Agent) startRun(ctx context.Context, errs chan error, stateDir string) {
 	// mark the node as booting so the healthcheck reports unhealthy until the run
 	// process completes successfully; best-effort, non-fatal.
 	if err := a.writeHealth(boxenconstants.HealthStatusBooting); err != nil {
 		a.l.Error("failed writing booting health status", "error", err.Error())
 	}
 
-	err := a.runPrepare(ctx)
+	err := a.runPrepare(ctx, stateDir)
 	if err != nil {
 		errs <- err
 
 		return
 	}
 
-	// no need to capture the process to kill as we passed the root ctx so itll cancel anyway
-	// if we catch a sigint/sigkill
+	// The run context stops QEMU, and the watcher reaps it before Run releases the state lock.
 	proc, err := a.startInstance(ctx, false)
 	if err != nil {
 		errs <- err
@@ -89,7 +112,12 @@ func (a *Agent) startRun(ctx context.Context, errs chan error) {
 		return
 	}
 
-	go a.watchInstance(ctx, proc, errs)
+	vmStopped := make(chan struct{})
+	go func() {
+		defer close(vmStopped)
+		a.watchInstance(ctx, proc, errs)
+	}()
+	defer func() { <-vmStopped }()
 
 	// start the tc service that stitches the container interfaces to the vm taps;
 	// this only runs during `run` (not packaging)
@@ -133,29 +161,42 @@ func (a *Agent) startRun(ctx context.Context, errs chan error) {
 	a.l.Info("run process completed successfully; marked healthy")
 
 	<-ctx.Done()
-
-	a.done <- struct{}{}
 }
 
 // runPrepare does everything that has to happen before the vm starts.
-func (a *Agent) runPrepare(ctx context.Context) error {
+func (a *Agent) runPrepare(ctx context.Context, stateDir string) error {
 	for _, prepare := range []func(context.Context) error{
 		a.runClabNICProvisionDelay,
 		a.runClabStartDelay,
 		a.runPreCommands,
-		a.runPrepareDisk,
-		func(context.Context) error { return a.runResolveInstanceUUID() },
-		func(context.Context) error {
-			a.p.ResolveDataNICMACs()
-
-			return nil
-		},
 	} {
 		err := prepare(ctx)
 		if err != nil {
 			return err
 		}
 	}
+
+	if err := a.p.VirtualMachine.ApplyConfiguration(false); err != nil {
+		return err
+	}
+
+	if stateDir != "" {
+		if err := a.preparePersistentInstance(ctx, stateDir); err != nil {
+			return fmt.Errorf("%s %q: %w", boxenconstants.EnvStateDir, stateDir, err)
+		}
+
+		return nil
+	}
+
+	if err := a.runPrepareDisk(ctx); err != nil {
+		return err
+	}
+
+	if err := a.runResolveInstanceUUID(); err != nil {
+		return err
+	}
+
+	a.p.ResolveDataNICMACs()
 
 	return nil
 }

@@ -48,7 +48,7 @@ the automation console. `/boxen/package.boot.log` retains the sequence from imag
 2. Write `1 booting` to `/health`.
 3. Wait for interfaces when `CLAB_INTFS` specifies a count, for at most `BOXEN_INTF_WAIT_TIMEOUT`, then honor `BOOT_DELAY` in seconds.
 4. Execute `preRunCommands` in the container shell.
-5. Create the disk overlay and resolve the VM UUID, reusing both on a restart of the same container.
+5. Apply the profile's VM configuration hook, prepare the disk overlay, and resolve the UUID and guest MACs for launch.
 6. Launch QEMU with the overlay and runtime hardware settings.
 7. Start the TC service that joins container interfaces to guest TAPs.
 8. Open the serial console and execute `run.process`.
@@ -61,6 +61,37 @@ Provisioning errors stop the run process before it can mark the node healthy. Bo
 ## The disk overlay
 
 The VM writes to `/boxen/disk.overlay.qcow2`, a qcow2 overlay backed by the packaged `/boxen/disk.qcow2`. The packaged disk is only read, so starting a node does not copy it into the container's writable layer; the layer holds just the guest's changes. A restart of the same container reuses the overlay and keeps those changes, and a new container starts from the packaged disk again.
+
+### Keep VM state across container recreation
+
+For a new node, create a writable host directory outside Containerlab's generated lab directory.
+Use one directory per node and bind-mount it at the path in `BOXEN_STATE_DIR`:
+
+```yaml
+name: persistent-router
+topology:
+  nodes:
+    r1:
+      kind: juniper_vjunosrouter
+      image: boxen-juniper_vjunos-router:25.2R1.9
+      binds:
+        - /srv/boxen-state/persistent-router/r1:/vm-state
+      env:
+        BOXEN_STATE_DIR: /vm-state
+        CLAB_MGMT_PASSTHROUGH: "true"
+        QEMU_MEMORY: "8192"
+```
+
+Save your changes inside the guest, then keep the same mount when changing a VM setting and
+running `containerlab apply`. If Containerlab recreates the container, Boxen boots the saved
+overlay with the new settings. It reuses the generated UUID, the Boxen-selected data MACs by
+NIC slot, and the automatic transparent management MAC. `UUID` and `CLAB_MGMT_MAC` still take
+precedence. Profile-defined and QEMU-assigned MACs remain under their existing ownership.
+
+Use the same packaged backing disk on each boot. Boxen rejects incompatible or incomplete state
+and refuses to share a state directory with a running node. Normal profile provisioning and
+any supplied startup configuration still run at boot. The guarantee covers persistent disk state
+and Boxen-managed identity; license continuity depends on what the appliance validates.
 
 ## Startup configuration
 

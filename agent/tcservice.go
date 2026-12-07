@@ -297,7 +297,7 @@ func (a *Agent) wireMgmtTap(ctx context.Context, tap, mgmt string) error {
 		return err
 	}
 
-	mac := os.Getenv(boxenconstants.EnvClabMgmtMAC)
+	mac := a.p.PinnedManagementMAC()
 	if mac != "" {
 		_, err = runNetCommand(ctx, "ip", "link", "set", "dev", mgmt, "address", mac)
 		if err != nil {

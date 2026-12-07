@@ -33,18 +33,19 @@ boxen build --disk /path/to/vendor.qcow2 --profile /path/to/profile.yaml
 | --- | --- | --- |
 | `CLAB_MGMT_PASSTHROUGH` | Profile setting | Nonempty case-insensitive `true` enables transparent management; other nonempty values disable it |
 | `CLAB_MGMT_DHCP` | `false` | In transparent mode, case-insensitive `true` selects DHCP template behavior |
-| `CLAB_MGMT_MAC` | Container management MAC, then generated fallback | MAC used for the transparent management guest NIC |
+| `CLAB_MGMT_MAC` | Saved automatic MAC with `BOXEN_STATE_DIR`, otherwise container management MAC or generated fallback | Explicit MAC for the transparent management guest NIC |
 | `CLAB_MGMT_INTF` | `<prefix>0` | Container management interface name |
 | `CLAB_INTF_PREFIX` | `eth` | Prefix used for container interface names |
 | `CLAB_INTFS` | `0` | Requested data-interface count; a nonzero count enables startup waiting for interfaces |
 | `BOXEN_INTF_WAIT_TIMEOUT` | `2m` | Go duration bounding the `CLAB_INTFS` wait; the VM then starts and later interfaces are wired when they appear. A nonpositive value fails the run |
+| `BOXEN_STATE_DIR` | Unset | Existing writable directory mounted into the container for one node's disk overlay, UUID, and Boxen-managed guest MACs. See [persistent VM state](../guides/running.md#keep-vm-state-across-container-recreation) |
 | `BOOT_DELAY` | `0` | Delay in seconds after interface provisioning and before guest boot |
 | `QEMU_MEMORY` | Profile `memory` | Override generated `-m` value |
 | `QEMU_CPU` | Profile `cpuEmulation` | Override generated CPU model |
 | `QEMU_SMP` | Profile CPU topology | Override generated SMP value when `cpuCores` is nonzero |
 | `QEMU_NIC_TYPE` | Profile `nicType` | Override the management and data NIC model |
 | `QEMU_ADDITIONAL_ARGS` | Empty | Append whitespace-split arguments after profile extras |
-| `UUID` | Generated once per container | VM system UUID; a generated UUID is kept across restarts of the same container |
+| `UUID` | Generated once per container or state directory | Override the VM system UUID |
 
 `CLAB_INTFS` is fixed when Containerlab creates the container, so it overcounts after links are removed from a running node; the bounded wait keeps such a node from waiting for interfaces that no longer exist. The integer helpers fall back to defaults for invalid integer input. Keep counts and delays nonnegative. Profile section overrides bypass the corresponding generators, so CPU and memory environment values do not replace explicitly overridden sections.
 
